@@ -3,6 +3,8 @@
 namespace Wallabag\CoreBundle\Repository;
 
 use Doctrine\Bundle\DoctrineBundle\Repository\ServiceEntityRepository;
+use Doctrine\Common\Collections\AbstractLazyCollection;
+use Doctrine\DBAL\Connection;
 use Doctrine\ORM\NoResultException;
 use Doctrine\ORM\QueryBuilder;
 use Doctrine\Persistence\ManagerRegistry;
@@ -494,26 +496,11 @@ class EntryRepository extends ServiceEntityRepository
     /**
      * Remove a tag from all user entries.
      *
-     * We need to loop on each entry attached to the given tag to remove it, since Doctrine doesn't know EntryTag entity because it's a ManyToMany relation.
-     * It could be faster with one query but I don't know how to retrieve the table name `entry_tag` which can have a prefix:
-     *
-     * DELETE et FROM entry_tag et WHERE et.entry_id IN ( SELECT e.id FROM entry e WHERE e.user_id = :userId ) AND et.tag_id = :tagId
-     *
      * @param int $userId
      */
     public function removeTag($userId, Tag $tag)
     {
-        $entries = $this->getSortedQueryBuilderByUser($userId)
-            ->innerJoin('e.tags', 't')
-            ->andWhere('t.id = :tagId')->setParameter('tagId', $tag->getId())
-            ->getQuery()
-            ->getResult();
-
-        foreach ($entries as $entry) {
-            $entry->removeTag($tag);
-        }
-
-        $this->getEntityManager()->flush();
+        $this->removeTags($userId, [$tag]);
     }
 
     /**
@@ -524,8 +511,38 @@ class EntryRepository extends ServiceEntityRepository
      */
     public function removeTags($userId, $tags)
     {
+        if (empty($tags)) {
+            return;
+        }
+
+        $metadata = $this->getClassMetadata();
+        $joinTable = $metadata->getAssociationMapping('tags')['joinTable'];
+
+        $this->getEntityManager()->getConnection()->executeStatement(
+            sprintf(
+                'DELETE FROM %s WHERE %s IN (:tagIds) AND %s IN (SELECT %s FROM %s WHERE %s = :userId)',
+                $joinTable['name'],
+                $joinTable['inverseJoinColumns'][0]['name'],
+                $joinTable['joinColumns'][0]['name'],
+                $metadata->getSingleIdentifierColumnName(),
+                $metadata->getTableName(),
+                $metadata->getSingleAssociationJoinColumnName('user')
+            ),
+            [
+                'tagIds' => array_map(static fn (Tag $tag) => $tag->getId(), $tags),
+                'userId' => $userId,
+            ],
+            [
+                'tagIds' => Connection::PARAM_INT_ARRAY,
+            ]
+        );
+
         foreach ($tags as $tag) {
-            $this->removeTag($userId, $tag);
+            $entries = $tag->getEntries();
+
+            if ($entries instanceof AbstractLazyCollection && $entries->isInitialized()) {
+                $this->getEntityManager()->refresh($tag);
+            }
         }
     }
 
